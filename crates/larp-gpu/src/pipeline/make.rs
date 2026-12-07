@@ -56,11 +56,11 @@ pub(crate) struct Pending {
     /// first and the last frame ([`note_dropped`]).
     #[cfg(feature = "diagnostics")]
     dropped: Mutex<Option<(u64, u64, u64)>>,
-    /// A budgeted wait already dropped a draw or dispatch with this
-    /// pipeline: never budget-drop it again (`ready` waits in full), so a
-    /// one-time draw unknown to [`Pending::lasting`] can only be lost once
-    /// per pipeline, not forever (#335).
-    dropped_once: AtomicBool,
+    /// Draws and dispatches a budgeted wait dropped with this pipeline. At
+    /// [`wait_drops`] (one by default) it is never budget-dropped again
+    /// (`ready` waits in full), so a draw unknown to [`Pending::lasting`]
+    /// is lost a bounded number of times per pipeline, not forever (#335).
+    budget_drops: AtomicU8,
     /// The quad mask variant of this one's pipeline ([`Pending::quad_of`]),
     /// made with its graphics state.
     base: Option<Arc<Pending>>,
@@ -85,7 +85,7 @@ impl Pending {
             warmed: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
-            dropped_once: AtomicBool::new(false),
+            budget_drops: AtomicU8::new(0),
             base: None,
         }
     }
@@ -104,7 +104,7 @@ impl Pending {
             warmed: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
-            dropped_once: AtomicBool::new(false),
+            budget_drops: AtomicU8::new(0),
             base: Some(base.clone()),
         }
     }
@@ -508,7 +508,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         match budgeted_wait(
             p.lasting(),
             p.base.is_some(),
-            p.dropped_once.load(Ordering::Relaxed),
+            p.budget_drops.load(Ordering::Relaxed) >= wait_drops(),
             pipeline_wait_budget(),
             quad_variant_waits(),
         ) {
@@ -521,10 +521,10 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
             BudgetedWait::Wait(budget) => {
                 wait_budgeted(p, frame, budget);
                 if p.made.get().is_none() {
-                    // This pipeline has now lost a draw to the budget once;
-                    // the next ask waits in full (below), so an unknown
-                    // one-time draw can only be lost once, never forever.
-                    p.dropped_once.store(true, Ordering::Relaxed);
+                    // This pipeline has lost a draw to the budget; after
+                    // [`wait_drops`] of them the next ask waits in full
+                    // (below), so an unknown draw is never lost forever.
+                    let _ = p.budget_drops.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1));
                 }
             }
             BudgetedWait::DefaultPath => {
@@ -596,6 +596,27 @@ fn quad_variant_waits() -> bool {
 fn parse_wait_budget(raw: Option<&str>) -> Option<Duration> {
     let ms = raw?.trim().parse::<u64>().ok()?;
     (ms > 0).then(|| Duration::from_millis(ms))
+}
+
+fn parse_wait_drops(raw: Option<&str>) -> u8 {
+    raw.and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(1).clamp(1, 60) as u8
+}
+
+/// How many draws a non-lasting pipeline may lose to the wait budget
+/// before its next ask waits in full (`LARP_PIPELINE_WAIT_DROPS=<1..60>`,
+/// default 1). The full wait makes the pipeline on the title's thread when
+/// no worker has begun it (`wait`, `make_here`): a few frames more of
+/// budget let a worker finish it instead, without the unbounded drops
+/// that left lighting and water wrong (#942).
+fn wait_drops() -> u8 {
+    static N: OnceLock<u8> = OnceLock::new();
+    *N.get_or_init(|| {
+        let n = parse_wait_drops(std::env::var("LARP_PIPELINE_WAIT_DROPS").ok().as_deref());
+        if n > 1 {
+            tracing::info!(drops = n, "pipelines: a non-lasting pipeline may lose this many draws to the wait budget (LARP_PIPELINE_WAIT_DROPS)");
+        }
+        n
+    })
 }
 
 /// Opt-in per-frame wait budget (`LARP_PIPELINE_WAIT_MS=<ms>`) for
@@ -2089,6 +2110,17 @@ mod tests {
             BudgetedWait::Wait(Duration::from_millis(8))
         );
         assert_eq!(budgeted_wait(false, false, true, b, true), BudgetedWait::DefaultPath);
+    }
+
+    #[test]
+    fn wait_drops_default_to_one_and_stay_bounded() {
+        assert_eq!(parse_wait_drops(None), 1);
+        assert_eq!(parse_wait_drops(Some("")), 1);
+        assert_eq!(parse_wait_drops(Some("0")), 1);
+        assert_eq!(parse_wait_drops(Some(" 3 ")), 3);
+        assert_eq!(parse_wait_drops(Some("200")), 60);
+        assert_eq!(parse_wait_drops(Some("999")), 60);
+        assert_eq!(parse_wait_drops(Some("x")), 1);
     }
 
     #[test]
