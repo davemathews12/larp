@@ -3447,21 +3447,26 @@ static SPARE: Mutex<Spare<Chunk>> = Mutex::new(Spare::new());
 
 /// A scratch chunk of `size` bytes: one kept ([`SPARE`]) or a new one.
 fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
-    let kept = {
+    // Read before the lock; with the thread off nothing more is done under it.
+    let ahead = scratch_ahead();
+    let (kept, left) = {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
         let chunk = spare.take(size);
-        (chunk, spare.count(size))
+        let left = if ahead > 0 { spare.count(size) } else { 0 };
+        (chunk, left)
     };
-    if let (Some(chunk), left) = kept {
+    if let Some(chunk) = kept {
         ALIVE[3].fetch_sub(1, Ordering::Relaxed);
         ALIVE[4].fetch_sub(size, Ordering::Relaxed);
         ALIVE[5].fetch_add(1, Ordering::Relaxed);
-        ahead_wake(left);
+        if ahead > 0 {
+            ahead_wake(ahead, left);
+        }
         return Some(chunk);
     }
-    ahead_wake(0);
-    if scratch_ahead() > 0 {
+    if ahead > 0 {
         AHEAD_COUNTS[AHEAD_MISSED].fetch_add(1, Ordering::Relaxed);
+        ahead_wake(ahead, 0);
     }
     make_chunk(host, size)
 }
@@ -3515,32 +3520,41 @@ const AHEAD_MADE: usize = 0;
 const AHEAD_MISSED: usize = 1;
 const AHEAD_FREED: usize = 2;
 
-/// A chunk was taken and `left` of its size are kept: wakes the thread
-/// making chunks ahead (started at the first) if that is fewer than wanted.
-fn ahead_wake(left: usize) {
-    let ahead = scratch_ahead();
-    if ahead == 0 || left >= ahead {
+/// The thread making chunks ahead: 0 not started, 1 running, 2 stopped for
+/// good (the device was removed: no chunk can be made).
+static AHEAD_STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// A chunk was taken and `left` of its size are kept, `ahead` wanted: wakes
+/// the thread making chunks ahead if fewer are kept, starting it the first
+/// time once the host is made (until then the next take tries again).
+fn ahead_wake(ahead: usize, left: usize) {
+    if left >= ahead {
         return;
     }
-    static STARTED: OnceLock<bool> = OnceLock::new();
-    let started = *STARTED.get_or_init(|| {
-        std::thread::Builder::new()
-            .name("larp-scratch-ahead".into())
-            .spawn(make_ahead)
-            .map_err(|e| tracing::warn!(error = %e, "scratch chunks ahead: no thread; lists make their own"))
-            .is_ok()
-    });
-    if started {
-        *AHEAD_WAKE.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
-        AHEAD_WAKE.1.notify_one();
+    match AHEAD_STATE.load(Ordering::Acquire) {
+        2 => return,
+        0 => {
+            let Some(Some(host)) = HOST.get() else { return };
+            if AHEAD_STATE.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+                let spawned = std::thread::Builder::new().name("larp-scratch-ahead".into()).spawn(move || make_ahead(host));
+                if let Err(e) = spawned {
+                    tracing::warn!(error = %e, "scratch chunks ahead: no thread; lists make their own");
+                    AHEAD_STATE.store(2, Ordering::Release);
+                    return;
+                }
+            }
+        }
+        _ => {}
     }
+    *AHEAD_WAKE.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+    AHEAD_WAKE.1.notify_one();
 }
 
 /// The thread making scratch chunks ahead: on each wake, for each size, makes
 /// what [`scratch_wanted`] says, one at a time and outside the [`SPARE`]
-/// lock, and keeps them.
-fn make_ahead() {
-    let Some(host) = host() else { return };
+/// lock, and keeps them. Ends for good when a chunk cannot be made on a
+/// removed device.
+fn make_ahead(host: &'static Host) {
     loop {
         {
             let mut woken = AHEAD_WAKE.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -3558,7 +3572,14 @@ fn make_ahead() {
                 if wanted == 0 {
                     break;
                 }
-                let Some(chunk) = make_chunk(host, size) else { break };
+                let Some(chunk) = make_chunk(host, size) else {
+                    // SAFETY: a live device.
+                    if unsafe { host.device.GetDeviceRemovedReason() }.is_err() {
+                        AHEAD_STATE.store(2, Ordering::Release);
+                        return;
+                    }
+                    break;
+                };
                 AHEAD_COUNTS[AHEAD_MADE].fetch_add(1, Ordering::Relaxed);
                 let back = SPARE.lock().unwrap_or_else(|e| e.into_inner()).give(chunk, size, SPARE_MOST);
                 match back {
