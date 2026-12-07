@@ -3425,6 +3425,11 @@ impl<T> Spare<T> {
         Some(self.kept.remove(at).0)
     }
 
+    /// How many kept things are of `size` bytes.
+    fn count(&self, size: u64) -> usize {
+        self.kept.iter().filter(|(_, s)| *s == size).count()
+    }
+
     /// Keeps `thing` (`size` bytes) unless that takes the kept bytes past
     /// `most`: then it comes back.
     fn give(&mut self, thing: T, size: u64, most: u64) -> Option<T> {
@@ -3442,13 +3447,27 @@ static SPARE: Mutex<Spare<Chunk>> = Mutex::new(Spare::new());
 
 /// A scratch chunk of `size` bytes: one kept ([`SPARE`]) or a new one.
 fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
-    if let Some(chunk) = SPARE.lock().unwrap_or_else(|e| e.into_inner()).take(size)
-    {
+    let kept = {
+        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        let chunk = spare.take(size);
+        (chunk, spare.count(size))
+    };
+    if let (Some(chunk), left) = kept {
         ALIVE[3].fetch_sub(1, Ordering::Relaxed);
         ALIVE[4].fetch_sub(size, Ordering::Relaxed);
         ALIVE[5].fetch_add(1, Ordering::Relaxed);
+        ahead_wake(left);
         return Some(chunk);
     }
+    ahead_wake(0);
+    if scratch_ahead() > 0 {
+        AHEAD_COUNTS[AHEAD_MISSED].fetch_add(1, Ordering::Relaxed);
+    }
+    make_chunk(host, size)
+}
+
+/// A new scratch chunk of `size` bytes, counted alive.
+fn make_chunk(host: &Host, size: u64) -> Option<Chunk> {
     let (buffer, data, card) = scratch_buffer(host, size)?;
     name(&buffer, || "list scratch".into());
     // SAFETY: a live buffer.
@@ -3461,6 +3480,104 @@ fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
         gpu,
         card,
     })
+}
+
+/// `LARP_SCRATCH_AHEAD=<n>` (0 to 16, 0 off, the default): a thread of the
+/// layer's keeps `n` scratch chunks of each size ([`SCRATCH_FIRST`],
+/// [`SCRATCH_CHUNK`]) made and kept ([`SPARE`]), so that a list that needs one
+/// takes it instead of making it on the thread recording or submitting. A
+/// buffer made in a GPU upload heap sometimes takes over 100 ms there (#1377).
+fn scratch_ahead() -> usize {
+    static AHEAD: OnceLock<usize> = OnceLock::new();
+    *AHEAD.get_or_init(|| parse_scratch_ahead(std::env::var("LARP_SCRATCH_AHEAD").ok().as_deref()))
+}
+
+fn parse_scratch_ahead(raw: Option<&str>) -> usize {
+    raw.and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(0).min(16)
+}
+
+/// How many chunks of a size to make ahead when `kept` of that size are kept
+/// and `ahead` are wanted, within the kept bytes' bound: `bytes` kept now.
+fn scratch_wanted(kept: usize, ahead: usize, size: u64, bytes: u64) -> usize {
+    let room = (SPARE_MOST.saturating_sub(bytes) / size) as usize;
+    ahead.saturating_sub(kept).min(room)
+}
+
+/// The thread making chunks ahead: woken when a chunk was taken and fewer than
+/// wanted are kept.
+static AHEAD_WAKE: (Mutex<bool>, std::sync::Condvar) = (Mutex::new(false), std::sync::Condvar::new());
+
+/// Since the start: chunks the thread made ahead; chunks a list made itself
+/// with the thread on (none was kept); chunks made ahead and freed because
+/// the kept bytes were full.
+pub(crate) static AHEAD_COUNTS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+const AHEAD_MADE: usize = 0;
+const AHEAD_MISSED: usize = 1;
+const AHEAD_FREED: usize = 2;
+
+/// A chunk was taken and `left` of its size are kept: wakes the thread
+/// making chunks ahead (started at the first) if that is fewer than wanted.
+fn ahead_wake(left: usize) {
+    let ahead = scratch_ahead();
+    if ahead == 0 || left >= ahead {
+        return;
+    }
+    static STARTED: OnceLock<bool> = OnceLock::new();
+    let started = *STARTED.get_or_init(|| {
+        std::thread::Builder::new()
+            .name("larp-scratch-ahead".into())
+            .spawn(make_ahead)
+            .map_err(|e| tracing::warn!(error = %e, "scratch chunks ahead: no thread; lists make their own"))
+            .is_ok()
+    });
+    if started {
+        *AHEAD_WAKE.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        AHEAD_WAKE.1.notify_one();
+    }
+}
+
+/// The thread making scratch chunks ahead: on each wake, for each size, makes
+/// what [`scratch_wanted`] says, one at a time and outside the [`SPARE`]
+/// lock, and keeps them.
+fn make_ahead() {
+    let Some(host) = host() else { return };
+    loop {
+        {
+            let mut woken = AHEAD_WAKE.0.lock().unwrap_or_else(|e| e.into_inner());
+            while !*woken {
+                woken = AHEAD_WAKE.1.wait(woken).unwrap_or_else(|e| e.into_inner());
+            }
+            *woken = false;
+        }
+        for size in [SCRATCH_FIRST, SCRATCH_CHUNK] {
+            loop {
+                let wanted = {
+                    let spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+                    scratch_wanted(spare.count(size), scratch_ahead(), size, spare.bytes)
+                };
+                if wanted == 0 {
+                    break;
+                }
+                let Some(chunk) = make_chunk(host, size) else { break };
+                AHEAD_COUNTS[AHEAD_MADE].fetch_add(1, Ordering::Relaxed);
+                let back = SPARE.lock().unwrap_or_else(|e| e.into_inner()).give(chunk, size, SPARE_MOST);
+                match back {
+                    None => {
+                        ALIVE[3].fetch_add(1, Ordering::Relaxed);
+                        ALIVE[4].fetch_add(size, Ordering::Relaxed);
+                    }
+                    Some(chunk) => {
+                        // Lists gave theirs back meanwhile: the kept bytes are full.
+                        ALIVE[1].fetch_sub(1, Ordering::Relaxed);
+                        ALIVE[2].fetch_sub(size, Ordering::Relaxed);
+                        AHEAD_COUNTS[AHEAD_FREED].fetch_add(1, Ordering::Relaxed);
+                        drop(chunk);
+                        break;
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// A list is done with `chunks` (it was reset after its submissions ran,
@@ -16886,5 +17003,46 @@ pub(crate) mod pix_test_support {
                 MockListPixOp::Close,
             ]
         );
+    }
+}
+
+#[cfg(test)]
+mod scratch_ahead_tests {
+    use super::{SCRATCH_CHUNK, SCRATCH_FIRST, SPARE_MOST, Spare, parse_scratch_ahead, scratch_wanted};
+
+    #[test]
+    fn scratch_ahead_is_off_by_default_and_bounded() {
+        assert_eq!(parse_scratch_ahead(None), 0);
+        assert_eq!(parse_scratch_ahead(Some("x")), 0);
+        assert_eq!(parse_scratch_ahead(Some(" 4 ")), 4);
+        assert_eq!(parse_scratch_ahead(Some("999")), 16);
+    }
+
+    #[test]
+    fn chunks_made_ahead_fill_up_to_the_wanted_count() {
+        assert_eq!(scratch_wanted(0, 4, SCRATCH_CHUNK, 0), 4);
+        assert_eq!(scratch_wanted(3, 4, SCRATCH_FIRST, 0), 1);
+        assert_eq!(scratch_wanted(5, 4, SCRATCH_CHUNK, 0), 0);
+        assert_eq!(scratch_wanted(0, 0, SCRATCH_CHUNK, 0), 0);
+    }
+
+    #[test]
+    fn chunks_made_ahead_never_take_the_kept_bytes_past_their_bound() {
+        // Room for one more 4 MiB chunk only.
+        assert_eq!(scratch_wanted(0, 16, SCRATCH_CHUNK, SPARE_MOST - SCRATCH_CHUNK), 1);
+        assert_eq!(scratch_wanted(0, 16, SCRATCH_CHUNK, SPARE_MOST), 0);
+        assert_eq!(scratch_wanted(0, 16, SCRATCH_CHUNK, SPARE_MOST + 1), 0);
+    }
+
+    #[test]
+    fn the_spare_counts_kept_things_by_size() {
+        let mut spare = Spare::<u8>::new();
+        assert!(spare.give(1, SCRATCH_FIRST, SPARE_MOST).is_none());
+        assert!(spare.give(2, SCRATCH_CHUNK, SPARE_MOST).is_none());
+        assert!(spare.give(3, SCRATCH_CHUNK, SPARE_MOST).is_none());
+        assert_eq!(spare.count(SCRATCH_FIRST), 1);
+        assert_eq!(spare.count(SCRATCH_CHUNK), 2);
+        assert_eq!(spare.take(SCRATCH_CHUNK), Some(3));
+        assert_eq!(spare.count(SCRATCH_CHUNK), 1);
     }
 }
