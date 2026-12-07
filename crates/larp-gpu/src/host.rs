@@ -4156,13 +4156,20 @@ pub(crate) static SCRATCH_ON_CARD: [std::sync::atomic::AtomicU64; 2] = [const { 
 /// ([`SCRATCH_ON_CARD`]) if the host can, else upload memory.
 #[track_caller]
 fn scratch_buffer(host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8, bool)> {
-    if let Some((buffer, data)) = host.card_mapped_buffer(Pool::Bind, size) {
+    if let Some((buffer, data)) = host.card_mapped_scratch(Pool::Bind, size) {
         crate::made::at("card-mapped buffer", size);
         SCRATCH_ON_CARD[0].fetch_add(1, Ordering::Relaxed);
         SCRATCH_ON_CARD[1].fetch_add(size, Ordering::Relaxed);
         return Some((buffer, data, true));
     }
     host.upload_buffer(Pool::Bind, size).map(|(buffer, data)| (buffer, data, false))
+}
+
+/// Whether scratch buffers in a GPU upload heap skip the OS's clear
+/// (`LARP_SCRATCH_NOT_ZEROED`, off by default; [`Host::card_mapped_scratch`]).
+fn scratch_not_zeroed() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::on("LARP_SCRATCH_NOT_ZEROED"))
 }
 
 /// Things of some sizes that nothing holds now, kept for whoever next asks
@@ -17488,6 +17495,30 @@ impl Host {
         size: u64,
         uav: bool,
     ) -> Option<(ID3D12Resource, *mut u8)> {
+        self.card_mapped_buffer_flags(pool, size, uav, D3D12_HEAP_FLAG_NONE)
+    }
+
+    /// [`Host::card_mapped_buffer`] for the lists' scratch: with
+    /// `LARP_SCRATCH_NOT_ZEROED`, a GPU upload heap buffer is asked for with
+    /// `D3D12_HEAP_FLAG_CREATE_NOT_ZEROED`, so the OS need not clear its
+    /// memory first. That clear goes through the card's paging queue, behind
+    /// the work already sent, and on a busy card a creation can wait for it
+    /// (#1377: 256 KiB and 4 MiB buffers at 110–163 ms, in groups that end
+    /// together). A runtime that refuses the flag gets the buffer without it.
+    pub(crate) fn card_mapped_scratch(&self, pool: Pool, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        let flags = if scratch_not_zeroed() { D3D12_HEAP_FLAG_CREATE_NOT_ZEROED } else { D3D12_HEAP_FLAG_NONE };
+        self.card_mapped_buffer_flags(pool, size, false, flags)
+    }
+
+    /// [`Host::card_mapped_buffer_as`] with `flags` for a GPU upload heap's
+    /// creation (NVAPI CPU-visible memory ignores them).
+    fn card_mapped_buffer_flags(
+        &self,
+        pool: Pool,
+        size: u64,
+        uav: bool,
+        flags: D3D12_HEAP_FLAGS,
+    ) -> Option<(ID3D12Resource, *mut u8)> {
         #[derive(Clone, Copy)]
         enum Kind {
             GpuUpload,
@@ -17556,14 +17587,25 @@ impl Host {
         // SAFETY: plain creation and mapping of a CPU-visible buffer.
         let made = unsafe {
             let created = match kind {
-                Kind::GpuUpload => self.device.CreateCommittedResource(
-                    &reported_heap,
-                    D3D12_HEAP_FLAG_NONE,
-                    &desc,
-                    D3D12_RESOURCE_STATE_COMMON,
-                    None,
-                    &mut buffer,
-                ),
+                Kind::GpuUpload => {
+                    let commit = |flags, buffer: &mut Option<ID3D12Resource>| {
+                        self.device.CreateCommittedResource(
+                            &reported_heap,
+                            flags,
+                            &desc,
+                            D3D12_RESOURCE_STATE_COMMON,
+                            None,
+                            buffer,
+                        )
+                    };
+                    match commit(flags, &mut buffer) {
+                        Err(_) if flags != D3D12_HEAP_FLAG_NONE => {
+                            buffer = None;
+                            commit(D3D12_HEAP_FLAG_NONE, &mut buffer)
+                        }
+                        made => made,
+                    }
+                }
                 Kind::Cvv => {
                     let heap = crate::nvapi::create_cpu_visible_heap(&self.device, size);
                     match heap {
