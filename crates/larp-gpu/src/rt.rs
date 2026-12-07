@@ -2194,11 +2194,15 @@ static REUSED: AtomicU64 = AtomicU64::new(0);
 /// default.
 fn reuse_rehydrates() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| reuse_on(std::env::var("LARP_RT_REUSE_REHYDRATES").ok().as_deref()))
+    *ON.get_or_init(|| larp_core::switch::on("LARP_RT_REUSE_REHYDRATES"))
 }
 
-fn reuse_on(raw: Option<&str>) -> bool {
-    matches!(raw.map(str::trim), Some("1" | "on" | "true" | "yes"))
+/// Whether a rehydrate at `dest` may stand on the structure there: not when a job of the same
+/// call already goes to `dest` (the map is brought up to date only when the call's jobs are
+/// recorded, so it still shows what stood before that job), and only when the structure
+/// standing there is a rehydrate's of the same `fingerprint`.
+fn may_reuse(queued: &[Job], dest: u64, fingerprint: Option<[u8; 32]>, standing: Option<[u8; 32]>) -> bool {
+    fingerprint.is_some() && standing == fingerprint && !queued.iter().any(|j| j.dest == dest)
 }
 
 /// A digest of everything a bottom level's build reads: its level, flags and count, each
@@ -2285,10 +2289,12 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
                 // that structure is the build's result already, and nothing is built.
                 let read = COPIES.with(|c| c.borrow()[before..].iter().map(|(_, at, len)| (*at, *len)).collect::<Vec<_>>());
                 job.fingerprint = fingerprint(&job, &read, |at, bytes| crate::host::read_title(at as *const u8, bytes));
-                let standing = job.fingerprint.is_some_and(|f| {
-                    map_read().as_ref().and_then(|m| m.get(&dest)).is_some_and(|s| s.lease.is_some() && !s.top && s.rehydrated == Some(f))
-                });
-                if standing {
+                let standing = map_read()
+                    .as_ref()
+                    .and_then(|m| m.get(&dest))
+                    .filter(|s| s.lease.is_some() && !s.top)
+                    .and_then(|s| s.rehydrated);
+                if may_reuse(&jobs, dest, job.fingerprint, standing) {
                     REUSED.fetch_add(1, Ordering::Relaxed);
                     COPIES.with(|c| c.borrow_mut().truncate(before));
                     continue;
@@ -5365,11 +5371,24 @@ mod reuse_tests {
     }
 
     #[test]
-    fn reuse_is_off_unless_asked() {
-        assert!(!reuse_on(None));
-        assert!(!reuse_on(Some("0")));
-        assert!(!reuse_on(Some("")));
-        assert!(reuse_on(Some("1")));
-        assert!(reuse_on(Some(" on ")));
+    fn a_rehydrate_stands_on_a_structure_of_the_same_fingerprint() {
+        let (a, b) = (Some([1; 32]), Some([2; 32]));
+        assert!(may_reuse(&[], 0x1000, a, a));
+        assert!(!may_reuse(&[], 0x1000, a, b));
+        assert!(!may_reuse(&[], 0x1000, a, None));
+        assert!(!may_reuse(&[], 0x1000, None, None));
+    }
+
+    #[test]
+    fn a_second_rehydrate_to_the_same_destination_in_one_call_is_built() {
+        // The call's first job to 0x1000 (other bytes) is queued; the map still shows the
+        // structure of the bytes the second job asks for, which the first will replace.
+        let a = Some([1; 32]);
+        let mut first = job();
+        first.dest = 0x1000;
+        assert!(!may_reuse(&[first], 0x1000, a, a));
+        let mut elsewhere = job();
+        elsewhere.dest = 0x2000;
+        assert!(may_reuse(&[elsewhere], 0x1000, a, a));
     }
 }
