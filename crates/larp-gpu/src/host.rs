@@ -14437,8 +14437,36 @@ mod meter_tests {
         );
     }
 
+    /// Set in the process [`counters_taken_by_logged_lines_are_per_frame_since_the_last_line`]
+    /// starts again for itself.
+    const COUNTERS_CHILD: &str = "LARP_METER_TEST_COUNTERS_CHILD";
+
+    /// Its exact per-frame figures come from process-wide counters (objects
+    /// made, allocators, small copies, heap passes, freed slots) that tests
+    /// outside this module may bump while it runs under the parallel runner,
+    /// so the second is counted in a process of its own, as
+    /// [`a_debug_second_leaves_the_host_uncreated`] does.
     #[test]
     fn counters_taken_by_logged_lines_are_per_frame_since_the_last_line() {
+        if std::env::var_os(COUNTERS_CHILD).is_none() {
+            let out = std::process::Command::new(std::env::current_exe().expect("this test binary"))
+                .args([
+                    "--exact",
+                    "host::meter_tests::counters_taken_by_logged_lines_are_per_frame_since_the_last_line",
+                    "--test-threads=1",
+                ])
+                .env(COUNTERS_CHILD, "1")
+                .output()
+                .expect("the test binary started again");
+            let said = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            // One test run: a name that matches none passes with 0.
+            assert!(out.status.success() && said.contains("1 passed;"), "{said}");
+            return;
+        }
         let _serial = serial();
         let lines = Arc::new(Mutex::new(Vec::new()));
         tracing::subscriber::with_default(Lines(lines.clone(), tracing::Level::DEBUG), || {
