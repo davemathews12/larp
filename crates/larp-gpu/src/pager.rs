@@ -1423,6 +1423,50 @@ mod tests {
         assert!(!allows_handout((2800 + 128) * MIB, 64 * KIB, PAGE as u64, lowered, native));
     }
 
+    /// The reserve fills and drains as `slots()` and `alloc_map` charge
+    /// the title's count through [`allows_handout`]: small pages are handed
+    /// out past the lowered budget until exactly the 128 MiB reserve is
+    /// used, then refused; a large hand-out stays refused while the count
+    /// is above the budget, and goes through again once small pages given
+    /// back bring the count down to leave it room (#4097 review).
+    #[test]
+    fn small_alloc_reserve_saturates_then_frees_for_large_streaming() {
+        const MIB: u64 = 1 << 20;
+        let page = PAGE as u64;
+        let small_page = SLOT as u64; // one slot: the smallest `slots()` ask
+        let large = 4 * MIB; // a world texture level's map: past the small cut-off
+        let lowered = 2800 * MIB;
+        let native = 6236 * MIB;
+        // Large streaming has filled the lowered budget to its last page.
+        let mut used = lowered - page;
+        let mut small_pages = 0u64;
+        while allows_handout(used, small_page, page, lowered, native) {
+            used += page;
+            small_pages += 1;
+            assert!(small_pages <= (SMALL_RESERVE_BYTES + page) / page, "the reserve never saturates");
+        }
+        // The last page of the budget, then the whole reserve, and no more.
+        assert_eq!(small_pages, 1 + SMALL_RESERVE_BYTES / page);
+        assert_eq!(used, lowered + SMALL_RESERVE_BYTES);
+        // Saturated: a small map is refused too, and large work all along.
+        assert!(!allows_handout(used, 256 << 10, 256 << 10, lowered, native));
+        assert!(!allows_handout(used, large, large, lowered, native));
+        // Giving back small pages: large work stays refused while the
+        // count is above the budget less its size, the reserve's pages
+        // never lending it room ...
+        while used + large > lowered {
+            assert!(!allows_handout(used, large, large, lowered, native));
+            used -= page;
+        }
+        // ... and goes through once it fits under the lowered budget.
+        assert!(allows_handout(used, large, large, lowered, native));
+        assert_eq!(used, lowered - large);
+        // Without a native ceiling (automatic budget, or no DXGI budget)
+        // nothing passes the lowered budget, small or large.
+        assert!(!allows_handout(lowered, small_page, page, lowered, 0));
+        assert!(allows_handout(lowered - page, small_page, page, lowered, 0));
+    }
+
     fn refused(budget: u64, budget_bytes: u64, room: u64, room_bytes: u64) -> Refused {
         Refused { budget, budget_bytes, room, room_bytes }
     }
