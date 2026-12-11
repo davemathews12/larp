@@ -301,6 +301,7 @@
         "recommend.why.mode_quality": "Der Modus verändert die Bildrate kaum (der Prozessor ist der begrenzende Faktor), und diese Karte hat genug Speicher für das schärfere Bild.",
         "recommend.why.resolution_1080": "Eine 4K-Ausgabe passt nicht in den Speicher dieser Karte; mit 1080p bleibt das Spiel spielbar.",
         "recommend.why.resolution_1440": "Diese Karte bewältigt eine 1440p-Ausgabe; auf einem 1440p-Monitor empfinden Spieler 1080p als unscharf.",
+        "recommend.why.resolution_display": "Dieser Monitor zeigt eine 4K-Ausgabe auf seine Größe verkleinert; eine Ausgabe, die er ganz zeigt, läuft deutlich schneller, bei etwas weniger Schärfe.",
         "recommend.why.stream_default": "Wenn du den Wert nicht änderst, bemisst larp das Streaming-Budget passend für diese Karte. Ein zu hohes Budget füllt den Grafikspeicher und lässt die Bildrate einbrechen; ein zu niedriges bremst das Textur-Streaming aus.",
         "recommend.why.tex_1": "Eine Stufe niedriger reduziert den Speicherbedarf naher Texturen um etwa drei Viertel, damit sich eine 8-GB-Karte auch in langen Sitzungen nicht füllt.",
         "recommend.why.tex_2": "Eine Karte mit 6 GB oder weniger ist schnell voll; zwei Stufen niedriger halten die Texturen im verfügbaren Speicher.",

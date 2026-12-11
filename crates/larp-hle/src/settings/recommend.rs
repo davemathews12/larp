@@ -208,6 +208,29 @@ const fn line(place: Place, key: &'static str, value: &'static str, guard: Guard
     Line { place, key, value, guard, why, evidence }
 }
 
+/// The largest output size the resolution setting offers, of a 16:9
+/// picture, that display `d` shows whole: for a display under 1440 rows
+/// that is no ultrawide (wider than 1.8:1), else `None`. Larger output is
+/// only scaled down to the display after it is made (#2445); a 16:9 size
+/// keeps the picture's shape, so the display shows it as it shows 4K.
+fn display_fit(d: larp_gpu::hwinfo::Display) -> Option<&'static str> {
+    if d.height >= 1440 || u64::from(d.width) * 10 > u64::from(d.height) * 18 {
+        return None;
+    }
+    SETTINGS
+        .iter()
+        .find(|s| s.key == "resolution")?
+        .choices
+        .iter()
+        .filter_map(|c| {
+            let (w, h) = larp_game::settings::size_of(c.value);
+            let fits = u64::from(w) * 9 == u64::from(h) * 16 && w <= d.width && h <= d.height;
+            fits.then_some((u64::from(w) * u64::from(h), c.text))
+        })
+        .max_by_key(|&(pixels, _)| pixels)
+        .map(|(_, text)| text)
+}
+
 /// The table: this PC to its recommended settings. `heap` is NVIDIA's shader
 /// heap as read (`None`: not read; `Some(None)`: the driver's default).
 ///
@@ -256,7 +279,8 @@ pub fn propose(hw: &Hardware, heap: Option<Option<u32>>) -> Proposal {
                 },
             ));
         }
-        // The output size: 4K down on small cards, 1440p where the card and the display carry it.
+        // The output size: 4K down on small cards, 1440p where the card and the display carry it,
+        // and on a display under 1440p the largest size it shows whole.
         let wide = hw.display.is_some_and(|d| d.height >= 1440 && d.width * 9 == d.height * 16);
         if tier <= Tier::Gb8 {
             lines.push(line(Settings, "resolution", "1920x1080", Is("3840x2160"), "recommend.why.resolution_1080", "settings-by-spec: Series X at 4K on 8-12 GB cards gives 2 to 12 fps (4 reports)"));
@@ -267,6 +291,9 @@ pub fn propose(hw: &Hardware, heap: Option<Option<u32>>) -> Proposal {
                 Always
             };
             lines.push(line(Settings, "resolution", "2560x1440", guard, "recommend.why.resolution_1440", "settings-by-spec: 7 reports (RTX 3080, 4070, 4070 Super, 4070 Ti, 4070 Ti Super, RX 6700, RX 9060 XT 16 GB)"));
+        } else if let Some(fit) = hw.display.and_then(display_fit) {
+            // Only where nothing is set: a size the player chose stays.
+            lines.push(line(Settings, "resolution", fit, Is("default"), "recommend.why.resolution_display", "#2445: on a 1080p display (RTX 4070 SUPER, 5-second medians of 180 s runs) the default 4K output took 36.0 ms a frame and 1920x1080 23.6 ms (DLSS: 34.1 and 25.2)"));
         }
         // The upscaler's mode: it barely moves the frame rate (the processor
         // is the limit), so it follows the card's memory.
@@ -820,8 +847,12 @@ mod tests {
         assert_eq!(value(&p, "resolution"), Some("2560x1440"));
         assert_eq!(value(&p, "frame_generation"), Some("2x"));
         assert_eq!(value(&p, "texture_detail"), None);
-        // A 1080p display, an ultrawide one and one not known: the size is left alone.
-        for display in [Some(Display { width: 1920, height: 1080, refresh_hz: 60, hdr: false }), Some(Display { width: 3440, height: 1440, refresh_hz: 165, hdr: false }), None] {
+        // A 1080p display: the size it shows whole (#2445).
+        let mut hw = pc("NVIDIA GeForce RTX 4070", Vendor::Nvidia, 12282);
+        hw.display = Some(Display { width: 1920, height: 1080, refresh_hz: 60, hdr: false });
+        assert_eq!(value(&propose(&hw, None), "resolution"), Some("1920x1080"));
+        // An ultrawide display and one not known: the size is left alone.
+        for display in [Some(Display { width: 3440, height: 1440, refresh_hz: 165, hdr: false }), None] {
             let mut hw = pc("NVIDIA GeForce RTX 4070", Vendor::Nvidia, 12282);
             hw.display = display;
             assert_eq!(value(&propose(&hw, None), "resolution"), None, "{display:?}");
@@ -1067,6 +1098,48 @@ mod tests {
             down.iter().any(|c| c.line.key == "resolution" && c.line.value == "2560x1440")
         );
     }
+    /// A display under 1440p shows a 4K output scaled down: a card that
+    /// carries more is offered the largest 16:9 size the display shows
+    /// whole, only while no size is set (#2445). Ultrawide displays, ones
+    /// no offered size fits and small cards (their own rule) are not.
+    #[test]
+    fn a_display_under_1440p_is_offered_the_size_it_shows_whole_while_none_is_set() {
+        let on = |vram_mb: u64, width: u32, height: u32| {
+            let mut hw = pc("NVIDIA GeForce RTX 4080", Vendor::Nvidia, vram_mb);
+            hw.display = Some(Display { width, height, refresh_hz: 144, hdr: false });
+            propose(&hw, None)
+        };
+        for (width, height, fit) in [
+            (1920, 1080, Some("1920x1080")),
+            (1920, 1200, Some("1920x1080")),
+            (1680, 1050, Some("1664x936")),
+            (1600, 900, Some("1280x720")),
+            (1366, 768, Some("1280x720")),
+            (2560, 1080, None),
+            (1024, 768, None),
+        ] {
+            assert_eq!(value(&on(16376, width, height), "resolution"), fit, "{width}x{height}");
+        }
+        // A 1440p display keeps its own rule; an 8 GB card keeps its own.
+        assert_eq!(value(&on(16376, 2560, 1440), "resolution"), Some("2560x1440"));
+        assert_eq!(value(&on(8192, 1920, 1080), "resolution"), Some("1920x1080"));
+        assert_eq!(on(8192, 1920, 1080).lines.iter().find(|l| l.key == "resolution").map(|l| l.guard), Some(Guard::Is("3840x2160")));
+        // Offered with nothing set; never over a size the player chose, 4K included.
+        let p = on(16376, 1920, 1080);
+        let resolution = |set: &'static str| {
+            changes(&p, &move |place, key| match (place, key) {
+                (Place::Settings, "resolution") => set.to_owned(),
+                _ => nothing_set(place, key),
+            })
+            .into_iter()
+            .find(|c| c.line.key == "resolution")
+        };
+        assert_eq!(resolution("").map(|c| (c.from, c.line.value)), Some(("default".to_owned(), "1920x1080")));
+        for chosen in ["3840x2160", "2560x1440", "1280x720"] {
+            assert!(resolution(chosen).is_none(), "{chosen}");
+        }
+    }
+
     /// The question changes nothing by itself: the cursor starts on "Not
     /// now", Enter there and Escape leave every setting as it was, and only
     /// Apply writes. "Never ask" is remembered.
