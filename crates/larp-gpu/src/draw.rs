@@ -3356,6 +3356,7 @@ impl State {
         compute: bool,
         writes: bool,
     ) -> Option<crate::memory::Ready> {
+        let _zone = larp_tracy::zone_fine!("bind: memory by address");
         let heap = match self.heaps[0] {
             0 => None,
             h => crate::descriptor::heap(h as This).host(),
@@ -3610,6 +3611,7 @@ impl State {
         CAST_USE.with_borrow_mut(CastUse::clear);
         #[cfg(feature = "diagnostics")]
         self.watch_picks(p, compute);
+        let state_zone = larp_tracy::zone_fine!("bind: heaps, root signature, pipeline");
         // Heaps first: a root signature with directly indexed heaps must be
         // set after them.
         if self.host_heaps != self.heaps {
@@ -3653,6 +3655,7 @@ impl State {
             list.keep(&p.pso);
             list.keep(&p.root);
         }
+        drop(state_zone);
         for stage in &p.stages {
             let t = stage.translated();
             let plan = &stage.plan;
@@ -3729,6 +3732,7 @@ impl State {
                 None
             };
             if let Some((param, dwords)) = stage.user_data {
+                let _zone = larp_tracy::zone_fine!("bind: user data");
                 let mut values = std::mem::take(&mut self.scratch.values);
                 values.clear();
                 values.resize(dwords as usize, 0);
@@ -3759,6 +3763,7 @@ impl State {
             }
             self.scratch.made = made;
             // The instance arrays of the top levels bound to the structure views (`crate::rt`).
+            let _roots_zone = larp_tracy::zone_fine!("bind: root views (CBV, SRV, UAV)");
             let mut arrays = [None; larp_shader::emit::sites::RTAS_VIEWS as usize];
             for (views, srv) in [(&stage.root_cbvs, false), (&stage.root_srvs, true)] {
                 for &(slot, param) in views {
@@ -5490,6 +5495,7 @@ impl State {
     /// through the stage's lists; such a stage reads samplers alone through
     /// its tables.)
     fn sampler_tables(&self, list: &HostList, used: &[UsedResource], compute: bool) {
+        let _zone = larp_tracy::zone_fine!("bind: sampler and view tables (no lists)");
         #[cfg(feature = "diagnostics")]
         let _whole = {
             use crate::descriptor::host::drawstat;
@@ -5526,6 +5532,7 @@ impl State {
         use crate::descriptor::host::drawstat;
         #[cfg(feature = "diagnostics")]
         let _whole = (drawstat::span(drawstat::TABLES, drawstat::TABLES_T), drawstat::span(drawstat::LIST_BINDS, drawstat::LIST_T));
+        let _zone = larp_tracy::zone_fine!("bind: table lists");
         let mut words = std::mem::take(&mut self.scratch.words);
         let mut starts = std::mem::take(&mut self.scratch.starts);
         let mut selected = std::mem::take(&mut self.scratch.selected);
@@ -5583,6 +5590,7 @@ impl State {
         // Live from here, before any look at a staged view
         // (`crate::descriptor::stage::Live`): what the lists name and made
         // readable stands while the state stays live.
+        let counts_zone = larp_tracy::zone_fine!("bind: table lists: live state and counts");
         let live = self.live.begin();
         self.seen.begin(list, live);
         // The counts the lists stand under, before any record's slot is
@@ -5600,6 +5608,7 @@ impl State {
                 objects: self.seen.objects_emptied,
             }
         };
+        drop(counts_zone);
         if !t.host.half_views.is_empty() {
             crate::halves::add(crate::halves::N::Binds, 1);
         }
@@ -5665,7 +5674,10 @@ impl State {
             let reads = Reads { named: &table_plan.named, bits: &table_plan.named_bits, picks };
             let lent = self.lent.take().unwrap_or_default();
             let mut built = std::mem::replace(self.built_mut(compute, at), lent);
-            let stood = self.stand(list, host, heap, heap_key, staged_here, (table, first, described), now, reads, &mut built);
+            let stood = {
+                let _zone = larp_tracy::zone_fine!("bind: table lists: stand a table's list");
+                self.stand(list, host, heap, heap_key, staged_here, (table, first, described), now, reads, &mut built)
+            };
             self.lent = Some(std::mem::replace(self.built_mut(compute, at), built));
             stood?;
             let reach = (table_plan.named.len() as u32).max(picks.last().map_or(0, |&k| k + 1));
@@ -5767,7 +5779,10 @@ impl State {
         }
         // The stage's own lists, together.
         if !words.is_empty() {
-            let (chunk, offset) = self.put(list, heap_key, host, words)?;
+            let (chunk, offset) = {
+                let _zone = larp_tracy::zone_fine!("bind: table lists: write the stage's own lists");
+                self.put(list, heap_key, host, words)
+            }?;
             for p in starts.iter_mut() {
                 if let Source::Own(start) = p.source {
                     (p.chunk, p.offset) = (chunk, offset + start as u64 * 4);
@@ -5780,6 +5795,7 @@ impl State {
         // (the list's scratch memory has gone on to its next), that chunk
         // is the bind's and the rest follow: three rounds at most, the
         // lists in the first chunk, then those in the second.
+        let _place_zone = larp_tracy::zone_fine!("bind: table lists: gather lists into one chunk, the stage's view");
         let mut target = starts.iter().find(|p| matches!(p.source, Source::Own(_))).unwrap_or(&starts[0]).chunk;
         for _ in 0..3 {
             let away: usize = starts.iter().filter(|p| p.chunk != target).map(|p| p.len).sum();
